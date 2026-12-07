@@ -1,6 +1,11 @@
 # RMVPE - Robust Model for Vocal Pitch Estimation
 # Source: https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
 # Simplified: removed JIT/ONNX/Intel XPU dependencies
+#
+# [역할] 보컬 음원(16kHz 모노)에서 10ms마다 음높이(f0, Hz)를 추정한다.
+#   analyzer.py 에서 RMVPE(...).infer_from_audio(y) 로 호출 → 곡의 음역대(midi_min/max) 계산에 사용
+# [처리 흐름] 오디오 → 로그 멜 스펙트로그램(128밴드) → U-Net(CNN) + BiGRU
+#   → 프레임마다 360개 음높이 칸의 확률 → 가중 평균으로 cents → Hz 변환 (무성음은 0)
 
 import os
 from typing import List
@@ -13,6 +18,7 @@ from librosa.util import pad_center
 from scipy.signal import get_window
 
 
+# 행렬곱으로 구현한 STFT (원본 호환용으로 남겨 둠, 현재는 MelSpectrogram 이 torch.stft 를 써서 사용하지 않음)
 class STFT(torch.nn.Module):
     def __init__(self, filter_length=1024, hop_length=512, win_length=None, window="hann"):
         super().__init__()
@@ -48,6 +54,7 @@ class STFT(torch.nn.Module):
         return torch.sqrt(real_part ** 2 + imag_part ** 2)
 
 
+# 양방향 GRU: 앞뒤 프레임 문맥을 함께 보고 음높이를 판단 (출력만 반환)
 class BiGRU(nn.Module):
     def __init__(self, input_features, hidden_features, num_layers):
         super().__init__()
@@ -58,6 +65,7 @@ class BiGRU(nn.Module):
         return self.gru(x)[0]
 
 
+# 3x3 합성곱 2번 + 잔차 연결(입력을 더해 줌). 채널 수가 다르면 1x1 합성곱으로 맞춤
 class ConvBlockRes(nn.Module):
     def __init__(self, in_channels, out_channels, momentum=0.01):
         super().__init__()
@@ -78,6 +86,7 @@ class ConvBlockRes(nn.Module):
         return self.conv(x) + self.shortcut(x)
 
 
+# 인코더 한 단계: 잔차 블록들 → (풀링 전 결과, 풀링으로 절반 줄인 결과) 반환
 class ResEncoderBlock(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size, n_blocks=1, momentum=0.01):
         super().__init__()
@@ -96,6 +105,7 @@ class ResEncoderBlock(nn.Module):
         return x
 
 
+# U-Net 인코더: 단계마다 크기는 절반, 채널은 2배. 각 단계 결과는 디코더의 skip 연결용으로 보관
 class Encoder(nn.Module):
     def __init__(self, in_channels, in_size, n_encoders, kernel_size, n_blocks, out_channels=16, momentum=0.01):
         super().__init__()
@@ -119,6 +129,7 @@ class Encoder(nn.Module):
         return x, concat_tensors
 
 
+# U-Net 가운데(병목) 구간: 크기를 줄이지 않고 잔차 블록만 반복
 class Intermediate(nn.Module):
     def __init__(self, in_channels, out_channels, n_inters, n_blocks, momentum=0.01):
         super().__init__()
@@ -132,6 +143,7 @@ class Intermediate(nn.Module):
         return x
 
 
+# 디코더 한 단계: 전치 합성곱으로 크기 2배 복원 → 인코더 결과와 이어 붙인 뒤 잔차 블록
 class ResDecoderBlock(nn.Module):
     def __init__(self, in_channels, out_channels, stride, n_blocks=1, momentum=0.01):
         super().__init__()
@@ -153,6 +165,7 @@ class ResDecoderBlock(nn.Module):
         return x
 
 
+# U-Net 디코더: 인코더 단계의 역순으로 skip 연결을 받아 원래 크기로 복원
 class Decoder(nn.Module):
     def __init__(self, in_channels, n_decoders, stride, n_blocks, momentum=0.01):
         super().__init__()
@@ -168,6 +181,7 @@ class Decoder(nn.Module):
         return x
 
 
+# 인코더 → 병목 → 디코더로 이어지는 U-Net 전체
 class DeepUnet(nn.Module):
     def __init__(self, kernel_size, n_blocks, en_de_layers=5, inter_layers=4, in_channels=1, en_out_channels=16):
         super().__init__()
@@ -181,6 +195,7 @@ class DeepUnet(nn.Module):
         return self.decoder(x, concat_tensors)
 
 
+# 전체 모델: 멜 스펙트로그램 → U-Net → BiGRU → 프레임마다 360칸(20 cents 간격) 음높이 확률(0~1)
 class E2E(nn.Module):
     def __init__(self, n_blocks, n_gru, kernel_size, en_de_layers=5, inter_layers=4, in_channels=1, en_out_channels=16):
         super().__init__()
@@ -199,6 +214,7 @@ class E2E(nn.Module):
         return self.fc(x)
 
 
+# 오디오 → 로그 멜 스펙트로그램 (모델 입력). clamp 로 log(0) 방지
 class MelSpectrogram(torch.nn.Module):
     def __init__(self, is_half, n_mel_channels, sampling_rate, win_length, hop_length,
                  n_fft=None, mel_fmin=0, mel_fmax=None, clamp=1e-5):
@@ -228,13 +244,16 @@ class MelSpectrogram(torch.nn.Module):
         return torch.log(torch.clamp(mel_output, min=self.clamp))
 
 
+# 외부에서 쓰는 진입점: 모델 로드 후 infer_from_audio(audio) 로 f0 배열을 얻는다
 class RMVPE:
+    # model_path: 학습된 가중치(.pt), is_half: FP16 사용 여부, device: 없으면 GPU 있으면 cuda
     def __init__(self, model_path: str, is_half: bool = False, device=None):
         self.is_half = is_half
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
 
+        # 128 멜 밴드, 16kHz, 창 1024, hop 160(=10ms), 30~8000Hz
         self.mel_extractor = MelSpectrogram(is_half, 128, 16000, 1024, 160, None, 30, 8000).to(device)
 
         model = E2E(4, 1, (2, 2))
@@ -244,9 +263,11 @@ class RMVPE:
         model = model.half() if is_half else model.float()
         self.model = model.to(device)
 
+        # 360칸 각각이 나타내는 음높이(cents, 10Hz 기준). 양 끝 4칸 패딩은 가중 평균 계산용
         cents_mapping = 20 * np.arange(360) + 1997.3794084376191
         self.cents_mapping = np.pad(cents_mapping, (4, 4))
 
+    # 멜 스펙트로그램 → 모델 출력(프레임별 360칸 확률). U-Net 때문에 프레임 수를 32의 배수로 패딩 후 잘라냄
     def mel2hidden(self, mel):
         with torch.no_grad():
             n_frames = mel.shape[-1]
@@ -257,12 +278,14 @@ class RMVPE:
             hidden = self.model(mel)
             return hidden[:, :n_frames]
 
+    # 확률 → cents → Hz. 무성음(cents 0 → 10Hz)은 0Hz 로 표시
     def decode(self, hidden, thred=0.03):
         cents_pred = self.to_local_average_cents(hidden, thred=thred)
         f0 = 10 * (2 ** (cents_pred / 1200))
         f0[f0 == 10] = 0
         return f0
 
+    # 메인 함수: 16kHz 모노 오디오(numpy/tensor) → 10ms 간격 f0(Hz) 배열. thred 보다 확신이 낮으면 0(무성음)
     def infer_from_audio(self, audio, thred=0.03):
         if not torch.is_tensor(audio):
             audio = torch.from_numpy(audio)
@@ -273,6 +296,8 @@ class RMVPE:
             hidden = hidden.astype("float32")
         return self.decode(hidden, thred=thred)
 
+    # 프레임마다 확률이 가장 높은 칸 주변 9칸을 확률로 가중 평균해 20 cents보다 정밀한 음높이를 구함
+    # 최대 확률이 thred 이하이면 목소리가 없다고 보고 0
     def to_local_average_cents(self, salience, thred=0.05):
         center = np.argmax(salience, axis=1)
         salience = np.pad(salience, ((0, 0), (4, 4)))

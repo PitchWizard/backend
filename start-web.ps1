@@ -22,7 +22,18 @@ if (-not (Test-Path $Cloudflared)) {
   throw "cloudflared가 없습니다. 'winget install Cloudflare.cloudflared' 후 다시 실행하세요."
 }
 
+# 8000 포트를 이미 다른 프로그램(따로 켠 uvicorn 등)이 쓰고 있으면 백엔드가 바로 꺼지므로 먼저 확인
+$busy = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($busy) {
+  $owner = Get-Process -Id $busy.OwningProcess -ErrorAction SilentlyContinue
+  Write-Host "8000 포트를 이미 사용 중입니다: PID $($busy.OwningProcess) ($($owner.ProcessName))" -ForegroundColor Red
+  Write-Host "따로 켜 둔 백엔드(uvicorn) 창을 닫거나, 아래 명령으로 끈 뒤 다시 실행하세요:" -ForegroundColor Yellow
+  Write-Host "  Stop-Process -Id $($busy.OwningProcess)" -ForegroundColor Yellow
+  exit 1
+}
+
 $procs = @()
+$names = @{}
 try {
   # 1) 백엔드
   Write-Host "[1/3] 백엔드 실행 중..." -ForegroundColor Cyan
@@ -31,6 +42,7 @@ try {
     -ArgumentList "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8000" `
     -RedirectStandardOutput (Join-Path $LogDir "backend.out.log") `
     -RedirectStandardError (Join-Path $LogDir "backend.err.log")
+  $names[$procs[-1].Id] = "백엔드(uvicorn) — backend.err.log 확인"
 
   # 2) 터널 (Quick Tunnel 주소는 cloudflared 로그(stderr)에 찍힘)
   Write-Host "[2/3] Cloudflare Tunnel 연결 중..." -ForegroundColor Cyan
@@ -40,6 +52,7 @@ try {
     -ArgumentList "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8000" `
     -RedirectStandardOutput (Join-Path $LogDir "tunnel.out.log") `
     -RedirectStandardError $tunnelLog
+  $names[$procs[-1].Id] = "터널(cloudflared) — tunnel.log 확인"
 
   $apiUrl = $null
   for ($i = 0; $i -lt 60 -and -not $apiUrl; $i++) {
@@ -51,6 +64,8 @@ try {
   }
   if (-not $apiUrl) { throw "터널 주소를 60초 안에 받지 못했습니다. $tunnelLog 를 확인하세요." }
   Write-Host "      백엔드 공개 주소: $apiUrl" -ForegroundColor Green
+  # 배포하기 전에 백엔드·터널이 살아 있는지 한 번 더 확인
+  foreach ($p in $procs) { if ($p.HasExited) { throw "프로세스 종료됨: $($names[$p.Id]) (outputs\logs)" } }
 
   # 3) 프론트 빌드 + 배포
   $siteUrl = "(배포 생략)"
@@ -78,7 +93,7 @@ try {
   Write-Host "실행 중: $siteUrl  (백엔드 $apiUrl)" -ForegroundColor Green
   Write-Host "종료하려면 Ctrl+C" -ForegroundColor Yellow
   while ($true) {
-    foreach ($p in $procs) { if ($p.HasExited) { throw "프로세스 종료됨: $($p.ProcessName) (outputs\logs 확인)" } }
+    foreach ($p in $procs) { if ($p.HasExited) { throw "프로세스 종료됨: $($names[$p.Id]) (outputs\logs)" } }
     Start-Sleep -Seconds 2
   }
 } finally {
