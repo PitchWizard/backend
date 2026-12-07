@@ -16,9 +16,11 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTRUMENTAL_DIR = os.path.join(_PROJECT_ROOT, "outputs", "instrumentals")
 SHIFTED_DIR = os.path.join(_PROJECT_ROOT, "outputs", "shifted")
 PITCH_FRAMES_DIR = os.path.join(_PROJECT_ROOT, "outputs", "pitch_frames")
+VOCALS_DIR = os.path.join(_PROJECT_ROOT, "outputs", "vocals")
 os.makedirs(INSTRUMENTAL_DIR, exist_ok=True)
 os.makedirs(SHIFTED_DIR, exist_ok=True)
 os.makedirs(PITCH_FRAMES_DIR, exist_ok=True)
+os.makedirs(VOCALS_DIR, exist_ok=True)
 
 
 # DB/ORM
@@ -85,6 +87,8 @@ class UserOut(BaseModel):
     low_note: str | None = None
     high_note: str | None = None
     avg_rms: float | None = None
+    chest_max: float | None = None
+    chest_high_note: str | None = None
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
 class VocalRangeRequest(BaseModel):
@@ -95,6 +99,8 @@ class VocalRangeRequest(BaseModel):
     low_note: str | None = None
     high_note: str | None = None
     avg_rms: float | None = None
+    chest_max: float | None = None
+    chest_high_note: str | None = None
 
 
 # ---------------------------
@@ -162,17 +168,29 @@ async def run_analysis_and_create_song(
     tmpdir = tempfile.mkdtemp(prefix="wizard_")
     try:
         # 1) 서비스 호출: 다운로드 + 분석 + DB 저장
-        song_id, instrumental_src = analyze_and_save(
+        song_id, instrumental_src, mdx_instrumental_src, vocals_src = analyze_and_save(
             title=title,
             artist=artist,
             audio_path=url,
         )
 
-        # 2) 반주 파일 영구 저장
+        # 2) Kim Vocal 반주 파일 영구 저장 ({song_id}.wav)
         if instrumental_src and os.path.exists(instrumental_src):
             ext = os.path.splitext(instrumental_src)[1] or ".wav"
             dest = os.path.join(INSTRUMENTAL_DIR, f"{song_id}{ext}")
             shutil.move(instrumental_src, dest)
+
+        # 3) MDX Main Inst 반주 파일 영구 저장 ({song_id}_mdx.wav)
+        if mdx_instrumental_src and os.path.exists(mdx_instrumental_src):
+            ext = os.path.splitext(mdx_instrumental_src)[1] or ".wav"
+            dest = os.path.join(INSTRUMENTAL_DIR, f"{song_id}_mdx{ext}")
+            shutil.move(mdx_instrumental_src, dest)
+
+        # 4) 보컬 파일 영구 저장 ({song_id}.wav)
+        if vocals_src and os.path.exists(vocals_src):
+            ext = os.path.splitext(vocals_src)[1] or ".wav"
+            dest = os.path.join(VOCALS_DIR, f"{song_id}{ext}")
+            shutil.move(vocals_src, dest)
 
         # 3) 생성된 레코드 읽어서 반환
         row = db.get(models.Song, song_id)
@@ -233,6 +251,8 @@ def save_vocal_range(data: VocalRangeRequest, db: Session = Depends(get_db)):
     user.low_note = data.low_note
     user.high_note = data.high_note
     user.avg_rms = data.avg_rms
+    user.chest_max = data.chest_max
+    user.chest_high_note = data.chest_high_note
 
     db.commit()
 
@@ -303,39 +323,54 @@ def get_pitch_frames(song_id: int, db: Session = Depends(get_db)):
 
 
 # ---------------------------
+@app.get("/songs/{song_id}/vocals")
+def get_vocals(song_id: int, db: Session = Depends(get_db)):
+    """분리된 보컬 파일 반환 (시연용)"""
+    for ext in (".wav", ".mp3", ".flac"):
+        candidate = os.path.join(VOCALS_DIR, f"{song_id}{ext}")
+        if os.path.exists(candidate):
+            return FileResponse(candidate, media_type="audio/wav", filename=f"song_{song_id}_vocals{ext}")
+    raise HTTPException(status_code=404, detail="보컬 파일이 없습니다. /songs/run 으로 먼저 분석을 실행하세요.")
+
+
 @app.get("/songs/{song_id}/accompaniment")
 def get_accompaniment(
     song_id: int,
     semitones: float = Query(0, ge=-5, le=5),
+    model: str = Query("kim", pattern="^(kim|mdx)$"),
     db: Session = Depends(get_db),
 ):
     """
     저장된 반주 파일을 semitones만큼 피치시프트하여 반환.
     semitones: -5 ~ +5 (기본값 0 = 원본)
+    model: "kim" = Kim Vocal 2 (기본값), "mdx" = UVR-MDX-NET-Inst_Main
     """
     from analyzer.pitch_shift import shift_accompaniment
 
-    # 반주 파일 탐색 (wav/mp3/flac 모두 허용)
+    # 모델별 파일 접미사: kim → {song_id}.wav, mdx → {song_id}_mdx.wav
+    suffix = "_mdx" if model == "mdx" else ""
+
     instrumental_path = None
     for ext in (".wav", ".mp3", ".flac"):
-        candidate = os.path.join(INSTRUMENTAL_DIR, f"{song_id}{ext}")
+        candidate = os.path.join(INSTRUMENTAL_DIR, f"{song_id}{suffix}{ext}")
         if os.path.exists(candidate):
             instrumental_path = candidate
             break
 
     if instrumental_path is None:
+        model_label = "MDX Main Inst" if model == "mdx" else "Kim Vocal 2"
         raise HTTPException(
             status_code=404,
-            detail=f"반주 파일이 없습니다. /songs/run 으로 먼저 분석을 실행하세요. (song_id={song_id})",
+            detail=f"{model_label} 반주 파일이 없습니다. /songs/run 으로 먼저 분석을 실행하세요. (song_id={song_id})",
         )
 
     # 원본 요청이면 그대로 반환
     if semitones == 0:
-        return FileResponse(instrumental_path, media_type="audio/wav", filename=f"song_{song_id}_original.wav")
+        return FileResponse(instrumental_path, media_type="audio/wav", filename=f"song_{song_id}_{model}_original.wav")
 
     # 캐시된 파일이 있으면 재사용
     sign = "+" if semitones > 0 else ""
-    shifted_filename = f"{song_id}_{sign}{semitones}.wav"
+    shifted_filename = f"{song_id}_{model}_{sign}{semitones}.wav"
     shifted_path = os.path.join(SHIFTED_DIR, shifted_filename)
 
     if not os.path.exists(shifted_path):
